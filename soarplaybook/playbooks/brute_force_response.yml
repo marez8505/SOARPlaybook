@@ -1,0 +1,218 @@
+playbook:
+  name: "Brute Force Attack Response"
+  description: >
+    Automated response to detected brute force / credential stuffing attacks.
+    Analyzes the attacking IP, evaluates account compromise risk, blocks
+    the attacker, resets compromised credentials, and implements detection
+    improvements.
+  author: "Edward Marez"
+  version: "1.0"
+  severity: "medium"
+  tags:
+    - brute-force
+    - authentication
+    - credential-attack
+    - account-lockout
+  mitre_attack:
+    - T1110.001   # Brute Force: Password Guessing
+    - T1110.002   # Brute Force: Password Cracking
+    - T1110.003   # Brute Force: Password Spraying
+    - T1110.004   # Brute Force: Credential Stuffing
+    - T1078        # Valid Accounts
+    - T1021        # Remote Services
+
+  variables:
+    attacker_ip: ""
+    target_username: ""
+    target_service: "VPN"
+    failed_attempts: 0
+    time_window_minutes: 15
+    account_locked: false
+    is_malicious: false
+    reputation_score: 0
+    country: ""
+    privilege_account: false
+    ticket_id: ""
+    isolation_id: ""
+
+  steps:
+    - id: "step_1"
+      name: "Look Up Attacking IP Reputation"
+      type: "action"
+      action: "ioc_lookup.check_ip"
+      inputs:
+        ip_address: "{{ attacker_ip }}"
+        threshold: 60
+      outputs:
+        - reputation_score
+        - is_malicious
+        - country
+        - category
+        - threat_feeds_matched
+        - asn
+      next: "step_2"
+
+    - id: "step_2"
+      name: "Geolocate Attacking IP"
+      type: "action"
+      action: "enrichment.geolocate_ip"
+      inputs:
+        ip_address: "{{ attacker_ip }}"
+      outputs:
+        - city
+        - region
+        - isp
+        - is_vpn
+        - is_tor
+        - is_proxy
+      next: "step_3"
+
+    - id: "step_3"
+      name: "Get Target User Context"
+      type: "action"
+      action: "enrichment.user_context"
+      inputs:
+        username: "{{ target_username }}"
+      outputs:
+        - full_name
+        - department
+        - privileged_account
+        - mfa_enabled
+        - risk_score
+        - recent_anomalies
+      next: "step_4"
+
+    - id: "step_4"
+      name: "Evaluate Attack Severity"
+      type: "decision"
+      condition: "{{ is_malicious == True or is_tor == True or failed_attempts > 50 }}"
+      on_true: "step_5_block"
+      on_false: "step_5_rate_limit"
+
+    - id: "step_5_block"
+      name: "Block Attacker IP at Firewall"
+      type: "action"
+      action: "firewall.block_ip"
+      inputs:
+        ip_address: "{{ attacker_ip }}"
+        reason: "Brute force attack: {{ failed_attempts }} failed attempts from {{ country }}. Reputation: {{ reputation_score }}/100."
+        direction: "inbound"
+      outputs:
+        - rule_id
+        - block_success
+        - firewall_device
+      next: "step_6"
+
+    - id: "step_5_rate_limit"
+      name: "Create Rate-Limit Rule"
+      type: "action"
+      action: "firewall.create_rule"
+      inputs:
+        rule_name: "RATE-LIMIT-{{ attacker_ip }}"
+        source_ip: "{{ attacker_ip }}"
+        destination_port: "443"
+        protocol: "tcp"
+        action: "rate-limit"
+        reason: "Suspicious brute force activity from {{ attacker_ip }}"
+      outputs:
+        - rule_id
+        - rule_name
+      next: "step_6"
+
+    - id: "step_6"
+      name: "Assess Account Compromise — Was Login Successful?"
+      type: "decision"
+      condition: "{{ account_locked == False and failed_attempts > 10 }}"
+      on_true: "step_7_reset"
+      on_false: "step_7_ticket"
+
+    - id: "step_7_reset"
+      name: "Force Password Reset on Targeted Account"
+      type: "action"
+      action: "endpoint.reset_credentials"
+      inputs:
+        username: "{{ target_username }}"
+        domain: "CORP"
+        reason: "Account targeted by brute force attack from {{ attacker_ip }}"
+        disable_account: false
+      outputs:
+        - credential_reset_success
+        - active_sessions_terminated
+        - temp_password_sent
+      next: "step_8"
+
+    - id: "step_7_ticket"
+      name: "Create Standard Security Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Brute Force Attack — {{ attacker_ip }} targeting {{ target_service }}"
+        severity: "medium"
+        description: "{{ failed_attempts }} failed auth attempts from {{ attacker_ip }} ({{ country }}) against {{ target_username }} on {{ target_service }}. Account locked: {{ account_locked }}."
+        category: "Brute Force Attack"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_10"
+
+    - id: "step_8"
+      name: "Check for Privileged Account Compromise"
+      type: "decision"
+      condition: "{{ privileged_account == True }}"
+      on_true: "step_9_critical"
+      on_false: "step_9_standard"
+
+    - id: "step_9_critical"
+      name: "Critical Escalation — Privileged Account Targeted"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "CRITICAL: Privileged Account Brute Force — {{ target_username }}"
+        severity: "critical"
+        description: "Privileged account {{ target_username }} was targeted by brute force from {{ attacker_ip }}. Credentials reset. {{ active_sessions_terminated }} active sessions terminated. Immediate IR review required."
+        category: "Account Compromise - Privileged"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_10"
+
+    - id: "step_9_standard"
+      name: "Create Standard Incident Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Brute Force Attack — {{ target_username }} credentials reset"
+        severity: "high"
+        description: "Account {{ target_username }} targeted by brute force from {{ attacker_ip }}. Password reset completed. {{ active_sessions_terminated }} sessions terminated."
+        category: "Brute Force Attack"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_10"
+
+    - id: "step_10"
+      name: "Notify User of Security Action"
+      type: "action"
+      action: "email_alert.notify_users"
+      inputs:
+        users:
+          - "{{ target_username }}@company.com"
+        message: "Your account has been flagged for suspicious login attempts from {{ attacker_ip }} ({{ country }}). Your password has been reset as a precautionary measure. Please contact the SOC if you have questions."
+        severity: "high"
+        subject: "[SECURITY ALERT] Suspicious Login Activity Detected"
+      outputs:
+        - recipients_notified
+        - message_id
+      next: "step_11"
+
+    - id: "step_11"
+      name: "Generate Incident Summary"
+      type: "action"
+      action: "documentation.generate_summary"
+      inputs:
+        outcome: "Attacker {{ attacker_ip }} blocked. {{ target_username }} credentials reset. {{ failed_attempts }} attack attempts mitigated."
+        playbook_name: "Brute Force Attack Response"
+        severity: "medium"
+      outputs:
+        - summary_text
+        - generated_at

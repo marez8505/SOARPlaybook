@@ -1,0 +1,243 @@
+playbook:
+  name: "Data Exfiltration Response"
+  description: >
+    Automated response to suspected data exfiltration events. Validates
+    the alert, identifies the exfiltration channel, blocks outbound
+    communication, isolates the source endpoint, preserves forensic
+    evidence, and initiates legal/compliance notification processes.
+  author: "Edward Marez"
+  version: "1.0"
+  severity: "critical"
+  tags:
+    - data-exfiltration
+    - dlp
+    - insider-threat
+    - network-monitoring
+  mitre_attack:
+    - T1041        # Exfiltration Over C2 Channel
+    - T1048        # Exfiltration Over Alternative Protocol
+    - T1567        # Exfiltration Over Web Service
+    - T1005        # Data from Local System
+    - T1560        # Archive Collected Data
+    - T1071        # Application Layer Protocol
+    - T1030        # Data Transfer Size Limits
+
+  variables:
+    source_hostname: ""
+    source_ip: ""
+    destination_ip: ""
+    destination_domain: ""
+    data_volume_mb: 0
+    data_classification: "confidential"
+    username: ""
+    protocol: "HTTPS"
+    port: 443
+    process_name: ""
+    alert_source: "DLP"
+    is_malicious: false
+    isolation_id: ""
+    ticket_id: ""
+    rule_id: ""
+
+  steps:
+    - id: "step_1"
+      name: "Validate Destination IP Reputation"
+      type: "action"
+      action: "ioc_lookup.check_ip"
+      inputs:
+        ip_address: "{{ destination_ip }}"
+        threshold: 60
+      outputs:
+        - reputation_score
+        - is_malicious
+        - country
+        - category
+        - asn
+      next: "step_2"
+
+    - id: "step_2"
+      name: "Check Destination Domain"
+      type: "action"
+      action: "ioc_lookup.check_domain"
+      inputs:
+        domain: "{{ destination_domain }}"
+        threshold: 65
+      outputs:
+        - domain_reputation
+        - domain_is_malicious
+        - domain_category
+      next: "step_3"
+
+    - id: "step_3"
+      name: "Geolocate Destination"
+      type: "action"
+      action: "enrichment.geolocate_ip"
+      inputs:
+        ip_address: "{{ destination_ip }}"
+      outputs:
+        - dest_country
+        - dest_city
+        - dest_isp
+        - is_vpn
+        - is_tor
+      next: "step_4"
+
+    - id: "step_4"
+      name: "Get Source User Context"
+      type: "action"
+      action: "enrichment.user_context"
+      inputs:
+        username: "{{ username }}"
+      outputs:
+        - full_name
+        - department
+        - privileged_account
+        - risk_score
+        - off_hours_activity
+        - recent_anomalies
+      next: "step_5"
+
+    - id: "step_5"
+      name: "Retrieve Source Asset Information"
+      type: "action"
+      action: "enrichment.asset_lookup"
+      inputs:
+        hostname: "{{ source_hostname }}"
+        ip_address: "{{ source_ip }}"
+      outputs:
+        - asset_criticality
+        - asset_type
+        - asset_owner
+        - patch_compliance
+      next: "step_6"
+
+    - id: "step_6"
+      name: "Evaluate Exfiltration Risk"
+      type: "decision"
+      condition: "{{ is_malicious == True or domain_is_malicious == True or data_volume_mb > 100 or is_tor == True }}"
+      on_true: "step_7_block_and_isolate"
+      on_false: "step_7_investigate"
+
+    - id: "step_7_block_and_isolate"
+      name: "Block Outbound Connection Immediately"
+      type: "action"
+      action: "firewall.block_ip"
+      inputs:
+        ip_address: "{{ destination_ip }}"
+        reason: "Active data exfiltration to {{ destination_ip }} ({{ country }}). Volume: {{ data_volume_mb }}MB. DLP alert."
+        direction: "outbound"
+      outputs:
+        - rule_id
+        - block_success
+        - firewall_device
+      next: "step_8_isolate"
+
+    - id: "step_7_investigate"
+      name: "Create Investigation Ticket — Lower Confidence"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Possible Data Exfiltration — {{ source_hostname }}"
+        severity: "medium"
+        description: "Outbound data transfer of {{ data_volume_mb }}MB to {{ destination_ip }} ({{ dest_country }}) from {{ username }} on {{ source_hostname }}. Requires manual investigation."
+        category: "Data Exfiltration - Under Investigation"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_12_summary"
+
+    - id: "step_8_isolate"
+      name: "Network Isolate Source Endpoint"
+      type: "action"
+      action: "endpoint.isolate"
+      inputs:
+        hostname: "{{ source_hostname }}"
+        ip_address: "{{ source_ip }}"
+        reason: "Active data exfiltration detected from this endpoint. Volume: {{ data_volume_mb }}MB to {{ destination_ip }}."
+        allow_soc_access: true
+      outputs:
+        - isolation_success
+        - isolation_id
+        - network_status
+      next: "step_9"
+
+    - id: "step_9"
+      name: "Collect Forensic Evidence"
+      type: "action"
+      action: "endpoint.collect_forensics"
+      inputs:
+        hostname: "{{ source_hostname }}"
+        artifacts:
+          - "Windows Event Logs"
+          - "Network Connections"
+          - "Browser History"
+          - "File System Timeline"
+          - "USB Device History"
+          - "Cloud Sync Logs"
+          - "Email Client Data"
+          - "Memory Dump"
+      outputs:
+        - collection_id
+        - artifact_count
+        - storage_path
+        - chain_of_custody
+        - package_size_mb
+      next: "step_10"
+
+    - id: "step_10"
+      name: "Create Critical Incident Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "DATA EXFILTRATION — {{ data_volume_mb }}MB sent to {{ destination_ip }}"
+        severity: "critical"
+        description: "Confirmed data exfiltration event. Source: {{ source_hostname }} ({{ username }}). Destination: {{ destination_ip }} ({{ dest_country }}). Volume: {{ data_volume_mb }}MB. Classification: {{ data_classification }}. Host isolated. Forensics collected: {{ storage_path }}."
+        category: "Data Exfiltration - Confirmed"
+        tags:
+          - data-exfiltration
+          - critical
+          - legal-hold
+          - soar-automated
+      outputs:
+        - ticket_id
+        - ticket_url
+        - assignee
+      next: "step_11"
+
+    - id: "step_11"
+      name: "Notify Management and Legal"
+      type: "action"
+      action: "email_alert.notify_management"
+      inputs:
+        message: "A confirmed data exfiltration event has been detected. {{ data_volume_mb }}MB of {{ data_classification }} data was sent from {{ source_hostname }} (user: {{ username }}) to {{ destination_ip }} in {{ dest_country }}. The endpoint has been isolated and evidence preserved. Incident ID: {{ ticket_id }}."
+        severity: "critical"
+        incident_id: "{{ ticket_id }}"
+        subject: "[CRITICAL] Data Exfiltration Incident Detected — Legal Review Required"
+      outputs:
+        - management_notified
+        - escalation_level
+      next: "step_12_report"
+
+    - id: "step_12_report"
+      name: "Generate Forensic Report"
+      type: "action"
+      action: "documentation.generate_report"
+      inputs:
+        format: "html"
+        playbook_name: "Data Exfiltration Response"
+        severity: "critical"
+        outcome: "Exfiltration blocked. {{ source_hostname }} isolated. {{ data_volume_mb }}MB exfil to {{ destination_ip }} ({{ dest_country }}) stopped. Evidence at {{ storage_path }}."
+      outputs:
+        - report_path
+        - generated_at
+
+    - id: "step_12_summary"
+      name: "Generate Investigation Summary"
+      type: "action"
+      action: "documentation.generate_summary"
+      inputs:
+        outcome: "Under investigation — no immediate containment. Manual review required."
+        playbook_name: "Data Exfiltration Response"
+        severity: "medium"
+      outputs:
+        - summary_text

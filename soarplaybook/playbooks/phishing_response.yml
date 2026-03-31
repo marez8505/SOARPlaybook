@@ -1,0 +1,211 @@
+playbook:
+  name: "Phishing Email Response"
+  description: >
+    Automated response playbook for reported phishing emails. Extracts email
+    indicators, checks sender and URL reputation, blocks malicious domains,
+    notifies affected users, and creates a formal incident ticket.
+  author: "Edward Marez"
+  version: "1.0"
+  severity: "medium"
+  tags:
+    - phishing
+    - email-security
+    - social-engineering
+  mitre_attack:
+    - T1566.001   # Phishing: Spearphishing Attachment
+    - T1566.002   # Phishing: Spearphishing Link
+    - T1598.003   # Phishing for Information: Spearphishing Link
+    - T1204.002   # User Execution: Malicious File
+
+  variables:
+    email_sender: ""
+    email_subject: ""
+    email_body: ""
+    suspicious_url: ""
+    attachment_hash: ""
+    affected_users: []
+    sender_domain: ""
+    reputation_score: 0
+    is_malicious: false
+    urls_found: []
+    ticket_id: ""
+
+  steps:
+    - id: "step_1"
+      name: "Extract Email Indicators of Compromise"
+      type: "action"
+      action: "enrichment.extract_email_iocs"
+      inputs:
+        email_sender: "{{ email_sender }}"
+        email_subject: "{{ email_subject }}"
+        email_body: "{{ email_body }}"
+      outputs:
+        - urls_found
+        - attachments_found
+        - sender_domain
+        - suspicious_keywords
+        - has_indicators
+      next: "step_2"
+
+    - id: "step_2"
+      name: "Check Sender Domain Reputation"
+      type: "action"
+      action: "ioc_lookup.check_domain"
+      inputs:
+        domain: "{{ sender_domain }}"
+        threshold: 70
+      outputs:
+        - reputation_score
+        - is_malicious
+        - category
+        - registrar
+        - creation_date
+      next: "step_3"
+
+    - id: "step_3"
+      name: "WHOIS Lookup on Sender Domain"
+      type: "action"
+      action: "enrichment.whois_lookup"
+      inputs:
+        domain: "{{ sender_domain }}"
+      outputs:
+        - is_newly_registered
+        - registrant_country
+        - days_since_registration
+      next: "step_4"
+
+    - id: "step_4"
+      name: "Check Suspicious URLs"
+      type: "action"
+      action: "ioc_lookup.check_url"
+      inputs:
+        url: "{{ suspicious_url }}"
+        threshold: 65
+      outputs:
+        - url_reputation_score
+        - url_is_malicious
+        - url_category
+      next: "step_5"
+
+    - id: "step_5"
+      name: "Evaluate Threat Level"
+      type: "decision"
+      condition: "{{ is_malicious == True or reputation_score > 70 or is_newly_registered == True }}"
+      on_true: "step_6_block"
+      on_false: "step_6_monitor"
+
+    - id: "step_6_block"
+      name: "Block Malicious Sender Domain"
+      type: "action"
+      action: "firewall.block_domain"
+      inputs:
+        domain: "{{ sender_domain }}"
+        reason: "Confirmed malicious phishing domain"
+        category: "Phishing"
+      outputs:
+        - rule_id
+        - block_success
+      next: "step_7"
+
+    - id: "step_6_monitor"
+      name: "Create Low-Priority Monitoring Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Suspicious email from {{ sender_domain }} — monitoring"
+        severity: "low"
+        description: "Email from {{ email_sender }} flagged for monitoring. Reputation score {{ reputation_score }}/100. No immediate blocking warranted."
+        category: "Phishing - Monitoring"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_12_close"
+
+    - id: "step_7"
+      name: "Check Attachment Hash (if present)"
+      type: "action"
+      action: "ioc_lookup.check_hash"
+      inputs:
+        file_hash: "{{ attachment_hash }}"
+        hash_type: "sha256"
+      outputs:
+        - verdict
+        - malware_family
+        - detection_ratio
+        - is_suspicious
+      next: "step_8"
+
+    - id: "step_8"
+      name: "Evaluate Malware Attachment"
+      type: "decision"
+      condition: "{{ verdict == 'malware' or is_suspicious == True }}"
+      on_true: "step_9_malware"
+      on_false: "step_10_notify"
+
+    - id: "step_9_malware"
+      name: "Escalate — Malware Attachment Confirmed"
+      type: "action"
+      action: "email_alert.notify_soc"
+      inputs:
+        message: "Phishing email with confirmed malware attachment detected. Family: {{ malware_family }}. Detection: {{ detection_ratio }}. Domain: {{ sender_domain }}."
+        severity: "critical"
+        playbook_name: "Phishing Email Response"
+      outputs:
+        - message_id
+        - soc_team_notified
+      next: "step_10_notify"
+
+    - id: "step_10_notify"
+      name: "Notify Affected Users"
+      type: "action"
+      action: "email_alert.notify_users"
+      inputs:
+        users: "{{ affected_users }}"
+        message: "A phishing email from {{ sender_domain }} has been detected and blocked. Do not open any emails from this address. If you clicked any links, contact the SOC immediately."
+        severity: "high"
+        subject: "[SECURITY ALERT] Phishing Email Blocked - Action Required"
+      outputs:
+        - recipients_notified
+        - message_id
+      next: "step_11"
+
+    - id: "step_11"
+      name: "Create High-Priority Incident Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Phishing Attack — {{ sender_domain }}"
+        severity: "high"
+        description: "Phishing email campaign from {{ email_sender }}. Domain reputation: {{ reputation_score }}/100. {{ recipients_notified }} users notified. Blocking rule applied."
+        category: "Phishing - Active Attack"
+        tags:
+          - phishing
+          - email-security
+          - soar-automated
+      outputs:
+        - ticket_id
+        - ticket_url
+        - assignee
+      next: "step_12_report"
+
+    - id: "step_12_report"
+      name: "Generate Incident Report"
+      type: "action"
+      action: "documentation.generate_report"
+      inputs:
+        format: "html"
+        playbook_name: "Phishing Email Response"
+        severity: "high"
+        outcome: "Domain blocked. {{ recipients_notified }} users notified. Ticket {{ ticket_id }} created."
+      outputs:
+        - report_path
+        - generated_at
+
+    - id: "step_12_close"
+      name: "Generate Monitoring Summary"
+      type: "action"
+      action: "documentation.generate_summary"
+      inputs:
+        outcome: "Monitoring initiated — no immediate threat confirmed"
+        playbook_name: "Phishing Email Response"
+        severity: "low"

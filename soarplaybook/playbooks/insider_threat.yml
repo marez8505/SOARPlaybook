@@ -1,0 +1,251 @@
+playbook:
+  name: "Insider Threat Response"
+  description: >
+    Covert investigation playbook for suspected insider threat incidents.
+    Gathers user behavioral context, validates suspicious activity, assesses
+    data access patterns, and escalates discreetly to HR and Legal while
+    preserving evidence integrity and chain of custody.
+  author: "Edward Marez"
+  version: "1.0"
+  severity: "high"
+  tags:
+    - insider-threat
+    - ueba
+    - hr
+    - legal
+    - data-protection
+  mitre_attack:
+    - T1078        # Valid Accounts
+    - T1005        # Data from Local System
+    - T1039        # Data from Network Shared Drive
+    - T1025        # Data from Removable Media
+    - T1567.002   # Exfiltration Over Web Service: Exfiltration to Cloud Storage
+    - T1052        # Exfiltration Over Physical Medium
+    - T1560        # Archive Collected Data
+
+  variables:
+    username: ""
+    hostname: ""
+    ip_address: ""
+    alert_type: "UEBA"
+    anomaly_description: ""
+    risk_score: 0
+    data_accessed_mb: 0
+    destinations_accessed: []
+    is_privileged: false
+    off_hours_access: false
+    resignation_flag: false
+    investigation_id: ""
+    ticket_id: ""
+    collection_id: ""
+
+  steps:
+    - id: "step_1"
+      name: "Gather User Context — AD and HR Lookup"
+      type: "action"
+      action: "enrichment.user_context"
+      inputs:
+        username: "{{ username }}"
+      outputs:
+        - full_name
+        - department
+        - manager
+        - title
+        - privileged_account
+        - mfa_enabled
+        - risk_score
+        - recent_anomalies
+        - off_hours_activity
+        - vpn_usage
+      next: "step_2"
+
+    - id: "step_2"
+      name: "Retrieve Asset Context"
+      type: "action"
+      action: "enrichment.asset_lookup"
+      inputs:
+        hostname: "{{ hostname }}"
+        ip_address: "{{ ip_address }}"
+      outputs:
+        - asset_type
+        - asset_criticality
+        - asset_owner
+        - department
+        - network_zone
+      next: "step_3"
+
+    - id: "step_3"
+      name: "Correlate with Threat Intelligence"
+      type: "action"
+      action: "enrichment.threat_intel"
+      inputs:
+        indicator: "{{ username }}"
+        indicator_type: "user"
+      outputs:
+        - has_threat_intel
+        - confidence_score
+        - ttps
+      next: "step_4"
+
+    - id: "step_4"
+      name: "Assess Insider Threat Risk Level"
+      type: "decision"
+      condition: "{{ risk_score > 60 or privileged_account == True or off_hours_activity == True }}"
+      on_true: "step_5_high_risk"
+      on_false: "step_5_low_risk"
+
+    - id: "step_5_high_risk"
+      name: "Covert Forensic Collection — High Risk"
+      type: "action"
+      action: "endpoint.collect_forensics"
+      inputs:
+        hostname: "{{ hostname }}"
+        artifacts:
+          - "Windows Event Logs (Security, Application)"
+          - "File Access History"
+          - "USB Device Logs"
+          - "Cloud Upload Logs (OneDrive, Dropbox, GDrive)"
+          - "Email Sent Items"
+          - "Browser Download History"
+          - "Print Spool Logs"
+          - "VPN Access Logs"
+          - "SharePoint Access Logs"
+          - "DLP Policy Violations"
+      outputs:
+        - collection_id
+        - artifact_count
+        - storage_path
+        - chain_of_custody
+        - package_size_mb
+      next: "step_6"
+
+    - id: "step_5_low_risk"
+      name: "Standard Activity Monitoring Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "UEBA Alert — Anomalous Activity: {{ username }}"
+        severity: "low"
+        description: "Low-risk UEBA alert for {{ username }} ({{ department }}). Anomaly: {{ anomaly_description }}. Risk score: {{ risk_score }}. Monitoring ticket created for 30-day watch period."
+        category: "Insider Threat - Monitoring"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_11_summary"
+
+    - id: "step_6"
+      name: "Check for Data Exfiltration Indicators"
+      type: "decision"
+      condition: "{{ data_accessed_mb > 50 or off_hours_activity == True }}"
+      on_true: "step_7_dlp_check"
+      on_false: "step_7_standard"
+
+    - id: "step_7_dlp_check"
+      name: "Run IP Reputation on Accessed Destinations"
+      type: "action"
+      action: "ioc_lookup.check_ip"
+      inputs:
+        ip_address: "{{ ip_address }}"
+        threshold: 50
+      outputs:
+        - destination_reputation
+        - destination_is_malicious
+        - destination_country
+        - destination_category
+      next: "step_8"
+
+    - id: "step_7_standard"
+      name: "Create Investigation Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Insider Threat Investigation — {{ username }}"
+        severity: "medium"
+        description: "Insider threat investigation initiated for {{ username }} ({{ department }}). Risk score: {{ risk_score }}. Off-hours activity: {{ off_hours_activity }}. Forensics collected at {{ storage_path }}."
+        category: "Insider Threat - Investigation"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_10"
+
+    - id: "step_8"
+      name: "Evaluate Resignation or Termination Risk"
+      type: "decision"
+      condition: "{{ resignation_flag == True or privileged_account == True }}"
+      on_true: "step_9_disable"
+      on_false: "step_9_restrict"
+
+    - id: "step_9_disable"
+      name: "Disable Account — Imminent Departure / High Risk"
+      type: "action"
+      action: "endpoint.reset_credentials"
+      inputs:
+        username: "{{ username }}"
+        domain: "CORP"
+        reason: "Insider threat investigation — account suspended pending review"
+        disable_account: true
+      outputs:
+        - credential_reset_success
+        - account_disabled
+        - active_sessions_terminated
+      next: "step_10"
+
+    - id: "step_9_restrict"
+      name: "Apply Enhanced Monitoring (No Account Disable)"
+      type: "action"
+      action: "firewall.create_rule"
+      inputs:
+        rule_name: "MONITOR-{{ username }}"
+        source_ip: "{{ ip_address }}"
+        destination_ip: "any"
+        action: "monitor"
+        reason: "Enhanced monitoring for insider threat investigation: {{ username }}"
+      outputs:
+        - rule_id
+        - rule_name
+      next: "step_10"
+
+    - id: "step_10"
+      name: "Create Critical Insider Threat Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "INSIDER THREAT INVESTIGATION — {{ full_name }} ({{ username }})"
+        severity: "high"
+        description: "Insider threat investigation for {{ full_name }}, {{ title }}, {{ department }}. Risk score: {{ risk_score }}/100. Data accessed: {{ data_accessed_mb }}MB. Off-hours access: {{ off_hours_activity }}. Forensics: {{ storage_path }}. Chain of custody: {{ chain_of_custody }}. Account disabled: {{ account_disabled }}."
+        category: "Insider Threat - Confirmed Investigation"
+        tags:
+          - insider-threat
+          - hr
+          - legal
+          - soar-automated
+          - restricted
+      outputs:
+        - ticket_id
+        - ticket_url
+        - assignee
+      next: "step_11_report"
+
+    - id: "step_11_report"
+      name: "Generate Confidential IR Report"
+      type: "action"
+      action: "documentation.generate_report"
+      inputs:
+        format: "html"
+        playbook_name: "Insider Threat Response"
+        severity: "high"
+        outcome: "Insider threat investigation initiated for {{ username }}. Evidence preserved. Account action taken. HR and Legal notification pending."
+      outputs:
+        - report_path
+        - generated_at
+
+    - id: "step_11_summary"
+      name: "Generate Monitoring Summary"
+      type: "action"
+      action: "documentation.generate_summary"
+      inputs:
+        outcome: "Low-risk UEBA alert logged for monitoring. No immediate action taken."
+        playbook_name: "Insider Threat Response"
+        severity: "low"
+      outputs:
+        - summary_text

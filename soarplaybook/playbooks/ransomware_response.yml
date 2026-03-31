@@ -1,0 +1,233 @@
+playbook:
+  name: "Ransomware Incident Response"
+  description: >
+    Emergency response playbook for active ransomware infections. Executes
+    rapid containment to prevent lateral spread, preserves backup integrity,
+    blocks C2 communications, and initiates full incident response lifecycle
+    including legal notification. Time-to-contain is the critical metric.
+  author: "Edward Marez"
+  version: "1.0"
+  severity: "critical"
+  tags:
+    - ransomware
+    - critical-incident
+    - emergency-response
+    - business-continuity
+  mitre_attack:
+    - T1486        # Data Encrypted for Impact
+    - T1490        # Inhibit System Recovery
+    - T1489        # Service Stop
+    - T1059.001   # Command and Scripting Interpreter: PowerShell
+    - T1047        # Windows Management Instrumentation
+    - T1021.002   # Remote Services: SMB/Windows Admin Shares
+    - T1078        # Valid Accounts (lateral movement)
+    - T1070.001   # Indicator Removal: Clear Windows Event Logs
+    - T1562.001   # Impair Defenses: Disable or Modify Tools
+
+  variables:
+    infected_hostname: ""
+    infected_ip: ""
+    c2_ip: ""
+    c2_domain: ""
+    ransomware_family: ""
+    file_hash: ""
+    encryption_detected: true
+    backup_accessible: true
+    affected_shares: []
+    affected_users: []
+    ransom_note_path: ""
+    vss_deleted: false
+    ticket_id: ""
+    isolation_id: ""
+    rule_id: ""
+
+  steps:
+    - id: "step_1"
+      name: "IMMEDIATE: Isolate Infected Host"
+      type: "action"
+      action: "endpoint.isolate"
+      inputs:
+        hostname: "{{ infected_hostname }}"
+        ip_address: "{{ infected_ip }}"
+        reason: "RANSOMWARE INCIDENT — Emergency containment. Family: {{ ransomware_family }}"
+        allow_soc_access: true
+      outputs:
+        - isolation_success
+        - isolation_id
+        - network_status
+      next: "step_2"
+
+    - id: "step_2"
+      name: "Block C2 IP at Perimeter Firewall"
+      type: "action"
+      action: "firewall.block_ip"
+      inputs:
+        ip_address: "{{ c2_ip }}"
+        reason: "Ransomware C2 server — {{ ransomware_family }} campaign"
+        direction: "both"
+      outputs:
+        - rule_id
+        - block_success
+        - firewall_device
+      next: "step_3"
+
+    - id: "step_3"
+      name: "Block C2 Domain (DNS Sinkhole)"
+      type: "action"
+      action: "firewall.block_domain"
+      inputs:
+        domain: "{{ c2_domain }}"
+        reason: "Ransomware C2 domain — {{ ransomware_family }}"
+        category: "Ransomware"
+      outputs:
+        - dns_policy_updated
+        - sinkhole_ip
+      next: "step_4"
+
+    - id: "step_4"
+      name: "Validate Ransomware Hash"
+      type: "action"
+      action: "ioc_lookup.check_hash"
+      inputs:
+        file_hash: "{{ file_hash }}"
+        hash_type: "sha256"
+      outputs:
+        - verdict
+        - malware_family
+        - detection_ratio
+        - detection_count
+      next: "step_5"
+
+    - id: "step_5"
+      name: "Correlate with Known Ransomware Campaigns"
+      type: "action"
+      action: "enrichment.threat_intel"
+      inputs:
+        indicator: "{{ c2_ip }}"
+        indicator_type: "ip"
+      outputs:
+        - threat_actor
+        - campaign
+        - ttps
+        - confidence_score
+        - has_threat_intel
+      next: "step_6"
+
+    - id: "step_6"
+      name: "Preserve Forensic Evidence"
+      type: "action"
+      action: "endpoint.collect_forensics"
+      inputs:
+        hostname: "{{ infected_hostname }}"
+        artifacts:
+          - "Windows Event Logs (Security, System, Application)"
+          - "Memory Dump"
+          - "Prefetch Files"
+          - "Registry Hives"
+          - "Ransomware Binary"
+          - "Ransom Note"
+          - "Network Connections at Time of Incident"
+          - "Shadow Copy Status"
+          - "Scheduled Tasks"
+      outputs:
+        - collection_id
+        - artifact_count
+        - storage_path
+        - chain_of_custody
+        - package_size_mb
+      next: "step_7"
+
+    - id: "step_7"
+      name: "Assess Backup Integrity"
+      type: "decision"
+      condition: "{{ vss_deleted == True or backup_accessible == False }}"
+      on_true: "step_8_critical_escalation"
+      on_false: "step_8_standard_recovery"
+
+    - id: "step_8_critical_escalation"
+      name: "CRITICAL: Backups Compromised — Escalate to CISO"
+      type: "action"
+      action: "email_alert.notify_management"
+      inputs:
+        message: "RANSOMWARE CRITICAL: Backups are inaccessible or Shadow Copies have been deleted on {{ infected_hostname }}. This indicates a sophisticated attack by {{ ransomware_family }}. Recovery may require advanced forensics. Ransom payment decision may be required. Incident ID pending."
+        severity: "critical"
+        subject: "[EMERGENCY] Ransomware — Backups Compromised — Executive Action Required"
+      outputs:
+        - management_notified
+        - escalation_level
+      next: "step_9"
+
+    - id: "step_8_standard_recovery"
+      name: "Initiate Backup Recovery Process"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "Ransomware Recovery — Restore from Backup: {{ infected_hostname }}"
+        severity: "high"
+        description: "Backups are accessible. Initiate restore of {{ infected_hostname }} from last known good snapshot. Do NOT restore until forensic image is confirmed complete."
+        category: "Ransomware - Recovery"
+      outputs:
+        - ticket_id
+        - ticket_url
+      next: "step_9"
+
+    - id: "step_9"
+      name: "Create Critical Incident Ticket"
+      type: "action"
+      action: "ticket.create"
+      inputs:
+        title: "RANSOMWARE INCIDENT — {{ ransomware_family }} on {{ infected_hostname }}"
+        severity: "critical"
+        description: "Active ransomware infection confirmed. Family: {{ ransomware_family }}. Host isolated: {{ isolation_success }}. C2 blocked: {{ rule_id }}. Forensics collected: {{ storage_path }}. Threat actor: {{ threat_actor }}. Backups accessible: {{ backup_accessible }}."
+        category: "Ransomware Incident"
+        tags:
+          - ransomware
+          - critical
+          - emergency
+          - legal-hold
+          - soar-automated
+      outputs:
+        - ticket_id
+        - ticket_url
+        - assignee
+      next: "step_10"
+
+    - id: "step_10"
+      name: "Notify All Affected Users"
+      type: "action"
+      action: "email_alert.notify_users"
+      inputs:
+        users: "{{ affected_users }}"
+        message: "A ransomware incident has been detected on systems you have access to. IT Security has isolated affected systems. Do NOT attempt to access shared drives or network resources until cleared by the SOC. Contact security@company.com immediately if you observe encrypted files."
+        severity: "critical"
+        subject: "[EMERGENCY] Ransomware Incident — Immediate Action Required"
+      outputs:
+        - recipients_notified
+      next: "step_11"
+
+    - id: "step_11"
+      name: "Escalate to IR Team"
+      type: "action"
+      action: "ticket.escalate"
+      inputs:
+        ticket_id: "{{ ticket_id }}"
+        escalation_reason: "Active ransomware incident. {{ ransomware_family }} confirmed. Immediate IR team engagement required for recovery planning."
+        escalation_team: "IR Team"
+        new_severity: "critical"
+      outputs:
+        - escalation_success
+        - new_assignee
+      next: "step_12"
+
+    - id: "step_12"
+      name: "Generate Emergency Incident Report"
+      type: "action"
+      action: "documentation.generate_report"
+      inputs:
+        format: "html"
+        playbook_name: "Ransomware Incident Response"
+        severity: "critical"
+        outcome: "{{ ransomware_family }} ransomware contained on {{ infected_hostname }}. C2 blocked. Forensics preserved. {{ recipients_notified }} users notified. Ticket {{ ticket_id }} created."
+      outputs:
+        - report_path
+        - generated_at
